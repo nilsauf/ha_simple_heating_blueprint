@@ -106,22 +106,25 @@ Example logic:
 - With `override_duration` set, changing to `Comfort` or `Eco` against the
   schedule (or to `Manual`, see Manual Mode) moves the timer so the override
   ends after that many minutes, at the latest at the next schedule change.
-  Changing to `Off` or to the scheduled mode moves the timer back to the next
-  schedule change. The timer is moved with `timer.change`, so its running
-  duration stays and the override can be postponed (see Postponing). A
-  paused timer is left alone and the override has no time limit
+  If the schedule has no upcoming change and the timer is idle, the override
+  starts the timer for `override_duration`. Changing to `Off` or to the
+  scheduled mode moves the timer back to the next schedule change or leaves
+  it idle when there is none. Adjusting a running timer with `timer.change`
+  preserves its running duration so the override can be postponed (see
+  Postponing). A paused timer gives the override no time limit
 - Postponing: `automation.trigger` on this automation with
   `variables: {postpone: true}` (e.g. the card's tap) moves the timer's end by
-  `override_duration`, at most up to the end the timer was started for,
-  normally the next schedule change (`timer.change` refuses to go beyond the
-  running duration). Without room, with a paused timer or with
+  `override_duration`, capped by how much time can be added to the running
+  timer. With a constant schedule, this restores the full override duration
+  from the time of the request. Without room, with a paused timer or with
   `override_duration` at 0 nothing happens; the trace shows the reason. A
   plain "Run" of the automation reapplies the schedule
 - Resetting the timer (`timer.start` on a running timer, e.g. the card's
   double tap) reapplies the schedule immediately
-- An automation reload with a running timer recalculates the timer and
-  leaves the `input_select` untouched unless the scheduled mode changed, so
-  an override survives it, but loses its shortened end
+- If the current mode differs from the schedule on reload, it stays in
+  effect until the existing timer finishes or you use **Run**. If the timer
+  is idle, a reload schedules the next transition when one exists. A reload
+  leaves a paused timer and its current mode alone
 - A Home Assistant restart with an idle timer reapplies the schedule, so an
   override does not survive it
 - Without the `Manual` option, changing the thermostat's setpoint directly is
@@ -275,9 +278,9 @@ card with two extra rows:
 - **Schedule on/off**: pauses or starts the `plan_timer`. Switching it back
   on recalculates the schedule, so edits made while it was paused take effect
 - **Next transition**: the middle button shows when the next transition is due
-  - Tap: postpones it by `override_duration`, at most up to the schedule
-    change the timer was started for, so it only has an effect during a timed
-    override (see Manual Overrides). Requires `override_duration` > 0
+  - Tap: adds up to `override_duration` to the remaining time on the running
+    timer. With a constant schedule, this restores the full override duration
+    (see Manual Overrides). Requires `override_duration` > 0
   - Double tap: resets it to the schedule (asks for confirmation)
 - **Mode**: selects `Eco`, `Comfort` or `Off` on the `state_helper`. There
   is no `Manual` button: changing the card's setpoint selects `Manual` (see
@@ -321,8 +324,9 @@ which can be installed through [HACS](https://hacs.xyz/):
    - Immediate thermostat update (`Manual` only sets the HVAC mode to `heat`;
      a mode selected from the setpoint while the thermostat heats doesn't
      write the setpoint)
-   - With `override_duration` set and a running timer, move the timer to the
-     override's end (see Manual Overrides); otherwise no timer change
+   - With `override_duration` set, move a running timer to the override's end
+     or start an idle timer when the schedule has no upcoming change (see
+     Manual Overrides)
 
 4. **Thermostat setpoint changed** (only with the `Manual` option)
    - Ignored if the thermostat appears, becomes or comes back from
@@ -331,8 +335,8 @@ which can be installed through [HACS](https://hacs.xyz/):
      (except by this trigger) or the setpoint matches the current mode
    - Otherwise select the matching mode (see Manual Mode), which runs the
      state helper branch
-   - Already in `Manual`: extend the override's end (only with
-     `override_duration` > 0 and a running timer)
+   - Already in `Manual`: with `override_duration` set, extend the override's
+     end or start an idle timer when the schedule has no upcoming change
 
 5. **Thermostat setpoint unchanged for the grace period** (only with the
    `Manual` option and a grace period > 0)
@@ -343,15 +347,17 @@ which can be installed through [HACS](https://hacs.xyz/):
      `Comfort`/`Eco` mode
    - Then handled like a setpoint change
 
-6. **Home Assistant start / automation reloaded with an idle timer**
+6. **Home Assistant start with an idle timer**
    - The timer chain is broken (e.g. not restored, or expired while HA was down)
    - Recalculate, schedule next transition and set the `input_select` to the
      scheduled mode if it differs
 
-7. **Automation reloaded with a running timer**
-   - Recalculate and reschedule, so schedule edits take effect on the timer
-   - Set the `input_select` only if the scheduled mode differs from the
-     scheduled mode at the time the `input_select` last changed
+7. **Automation reloaded with an active or idle timer**
+   - Preserve a valid mode that differs from the current schedule and keep
+     its running deadline. With an idle timer, schedule the next transition
+     if there is one
+   - If the mode matches the schedule, update the timer from the current
+     schedule
    - A paused timer is left alone
 
 8. **Postpone** (`automation.trigger` with `variables: {postpone: true}`)
@@ -359,6 +365,10 @@ which can be installed through [HACS](https://hacs.xyz/):
      timer's running duration
    - Stop without a change if the timer isn't running, there is no room or
      `override_duration` is 0
+
+9. **Run manually**
+   - Apply the current schedule and replace any override deadline with the
+     next schedule transition
 
 Runs are queued (`mode: queued`) with `max: 50` instead of the default 10
 (the running run plus up to 49 waiting), as every setpoint report queues one
@@ -393,16 +403,13 @@ In every mode, the next start of the heating-off period is added as a
 candidate. Off-period boundaries are the next yearly occurrence of the
 configured MM-DD, so the configured year has no effect.
 
-The nearest future timestamp is selected, converted into a duration, and
-scheduled. The timer only fires when the mode actually changes (a schedule
-that is Comfort around the clock is re-evaluated after 8 days). If there is
-no next change (no Comfort ranges and no heating-off period), the timer stays
-idle until Home Assistant starts or the automation is reloaded.
+The timer is set for the nearest future schedule boundary or an earlier
+override deadline. A schedule that is Comfort around the clock is
+re-evaluated after 8 days. If there are no Comfort ranges and no heating-off
+period, the timer runs only for timed overrides.
 
-The whole evaluation is one template (`resolve(timestamp)`) that depends
-only on the timestamp it is given. It is evaluated for now and for the moment the
-`input_select` last changed; comparing the two decides whether the schedule
-actually changed and the `input_select` must be set on a reload.
+The schedule resolver (`resolve(timestamp)`) computes the scheduled mode
+and the next transition from the current time and configured inputs.
 
 ---
 

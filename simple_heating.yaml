@@ -7,7 +7,7 @@ blueprint:
     an optional heating-off period. Controls a thermostat via an input_select
     and automatically switches temperature and HVAC mode based on a timer.
   homeassistant:
-    min_version: 2025.4.0
+    min_version: 2025.7.0
 
   input:
     thermostat:
@@ -47,10 +47,11 @@ blueprint:
       description: >
         Minutes a manual change to Comfort or Eco (against the schedule) or
         to Manual lasts, at the latest until the schedule's mode next
-        changes. The plan timer is shortened accordingly, so the override
-        can be postponed by adding time to the timer. Choosing Off or the
-        scheduled mode resets the timer to the next schedule change. 0
-        disables this: overrides last until the timer finishes.
+        changes. The plan timer is adjusted to the override's end or started
+        when the schedule has no upcoming change. You can postpone the
+        override by adding time to the timer. Choosing Off or the scheduled
+        mode resets the timer to the next schedule change. 0 disables the
+        time limit, so overrides last until the timer finishes.
       default: 0
       selector:
         number:
@@ -231,8 +232,8 @@ triggers:
 
 conditions:
   # On start, only kick off the schedule if the timer chain is broken.
-  # On reload, also recalculate a running timer (the schedule may have been
-  # edited). A paused timer is left alone.
+  # On reload, also check a running timer for schedule edits. A paused
+  # timer is left alone.
   - condition: or
     conditions:
       - condition: not
@@ -454,10 +455,8 @@ actions:
           - stop: Setpoint matches the current mode
 
   - variables:
-      # Mode resolver. resolve(timestamp) returns "<mode> <next_change_ts>"
-      # using only the given timestamp (never now()), so it can be evaluated
-      # for both now and the moment the state helper last changed. A
-      # next_change_ts of 0 means the mode never changes.
+      # Mode resolver. resolve(timestamp) returns "<mode> <next_change_ts>".
+      # A next_change_ts of 0 means the mode never changes.
       #
       # Off period: boundaries are the next local 00:00 strictly after the
       # timestamp of the start day and of the day after the (inclusive) end
@@ -540,8 +539,7 @@ actions:
         {{ mode }} {{ ns.candidates | select('>', timestamp) | min | default(0) }}
         {%- endmacro -%}
         {%- set current = resolve(now_ts).split() -%}
-        {%- set previous = resolve(as_timestamp(states[state_helper].last_changed, now_ts) | int).split() -%}
-        {{ {'mode': current[0], 'previous_mode': previous[0], 'next_change_ts': current[1] | int} }}
+        {{ {'mode': current[0], 'next_change_ts': current[1] | int} }}
 
   ######################################################################
   # Setpoint changed → select the matching mode
@@ -656,6 +654,24 @@ actions:
       ######################################################################
       # Override → move the timer
       ######################################################################
+      - variables:
+          is_override: >
+            {{ mode == 'Manual' or (mode in ['Comfort', 'Eco'] and mode != schedule.mode) }}
+      # With a constant schedule, the timer is idle until an override needs
+      # a deadline of its own.
+      - if:
+          - condition: state
+            entity_id: !input plan_timer
+            state: idle
+          - "{{ override_duration > 0 and schedule.next_change_ts == 0 and is_override }}"
+        then:
+          - action: timer.start
+            target:
+              entity_id: "{{ plan_timer }}"
+            data:
+              duration: "{{ (override_duration * 60) | int }}"
+          - stop: Started the override timer for a constant schedule
+
       # Timed override: move the running timer to the override's end with
       # timer.change, which keeps the timer's running duration, so the end
       # can be postponed later (timer.change can't go beyond the running
@@ -675,15 +691,13 @@ actions:
                 {{ ([now_ts + override_duration * 60, schedule_end_ts] | reject('==', 0) | min) | int }}
               finishes_ts: "{{ as_timestamp(state_attr(plan_timer, 'finishes_at')) | round | int }}"
               running_duration: "{{ (state_attr(plan_timer, 'duration') | as_timedelta).total_seconds() | int }}"
-              # Manual (the schedule never resolves to it) and Comfort or Eco
-              # against the schedule are overrides. Off and the scheduled mode
-              # get the schedule's timer. A further setpoint change in Manual
-              # only extends the override, so an earlier end (e.g. postponed)
-              # is kept.
+              # Off and the scheduled mode get the schedule's timer. A
+              # further setpoint change in Manual only extends the override,
+              # keeping any later end (e.g. after postponing).
               target_ts: >
                 {%- if trigger.id in ['setpoint_changed', 'setpoint_settled'] -%}
                   {{ [override_end_ts, finishes_ts] | max }}
-                {%- elif mode == 'Manual' or (mode in ['Comfort', 'Eco'] and mode != schedule.mode) -%}
+                {%- elif is_override -%}
                   {{ override_end_ts }}
                 {%- else -%}
                   {{ schedule_end_ts }}
@@ -728,22 +742,25 @@ actions:
                       duration: "{{ target_ts - finishes_ts }}"
 
     ######################################################################
-    # Schedule → set state helper
+    # Schedule → rebuild the timer and apply the mode. On reload, a valid
+    # mode that differs from the edited schedule may be a manual override.
     ######################################################################
     else:
       - variables:
-          # Reapply the schedule unconditionally when the timer finished (this
-          # ends any override), was reset by the user, or its chain was broken
-          # (HA start or reload with an idle timer).
-          force_write: >
-            {{ trigger.id in ['timer_finished', 'timer_restarted']
-               or (trigger.id in ['ha_start', 'automation_reloaded'] and is_state(plan_timer, 'idle')) }}
+          preserve_override: >
+            {{ trigger.id == 'automation_reloaded'
+               and helper_mode in ['Comfort', 'Eco', 'Off', 'Manual']
+               and helper_mode != schedule.mode }}
+      - if:
+          - "{{ preserve_override and (is_state(plan_timer, 'active') or schedule.next_change_ts == 0) }}"
+        then:
+          - stop: Preserved current mode and override deadline on reload
 
       - action: timer.cancel
         target:
           entity_id: "{{ plan_timer }}"
       # Without a next change (no Comfort ranges and no off period) the timer
-      # stays idle until HA start or an automation reload.
+      # stays idle here.
       - if:
           - "{{ schedule.next_change_ts > 0 }}"
         then:
@@ -752,13 +769,10 @@ actions:
               entity_id: "{{ plan_timer }}"
             data:
               duration: "{{ schedule.next_change_ts - now_ts + 1 }}"
-      # Otherwise (reload with a running timer) only write when the schedule's
-      # mode changed since the state helper last changed, so a manual override
-      # survives a reload. Selecting the already active option would change
-      # nothing but mark the helper as set by the setpoint mapping, which
-      # would end a running grace period early.
+      # Selecting the already active option would mark the helper as set
+      # by the setpoint mapping and end a running grace period early.
       - if:
-          - "{{ (force_write or schedule.mode != schedule.previous_mode) and states(state_helper) != schedule.mode }}"
+          - "{{ not preserve_override and states(state_helper) != schedule.mode }}"
         then:
           - action: input_select.select_option
             target:
