@@ -24,6 +24,11 @@ blueprint:
         Manual changes are applied immediately and kept until the plan
         timer finishes (see Manual Override Duration). A Home Assistant
         restart reapplies the schedule.
+        Optionally add the option Manual: the thermostat's setpoint is then
+        watched, a setpoint matching the Comfort or Eco temperature selects
+        that mode and any other setpoint selects Manual, which keeps the
+        setpoint as an override. Without Manual, setpoint changes are
+        ignored.
       selector:
         entity:
           domain: input_select
@@ -40,12 +45,12 @@ blueprint:
     override_duration:
       name: Manual Override Duration
       description: >
-        Minutes a manual change to Comfort or Eco lasts, at the latest until
-        the schedule's mode next changes. The plan timer is shortened
-        accordingly, so the override can be postponed by adding time to the
-        timer. Choosing Off or the scheduled mode resets the timer to the
-        next schedule change. 0 disables this: overrides last until the timer
-        finishes.
+        Minutes a manual change to Comfort or Eco (against the schedule) or
+        to Manual lasts, at the latest until the schedule's mode next
+        changes. The plan timer is shortened accordingly, so the override
+        can be postponed by adding time to the timer. Choosing Off or the
+        scheduled mode resets the timer to the next schedule change. 0
+        disables this: overrides last until the timer finishes.
       default: 0
       selector:
         number:
@@ -53,6 +58,24 @@ blueprint:
           max: 1440
           step: 5
           unit_of_measurement: min
+    setpoint_grace_period:
+      name: Setpoint Change Grace Period
+      description: >
+        Seconds after a mode change during which setpoint changes are
+        ignored, so delayed device reports don't count as manual changes.
+        Mode changes the automation made itself from a setpoint change
+        (knob turned to the Comfort temperature, for example) don't start
+        it. An ignored setpoint is checked again once it has stayed
+        unchanged for this long (not in Off, where devices may report a
+        frost setpoint). Only used if the state selector has the option
+        Manual. 0 disables the guard.
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 300
+          step: 5
+          unit_of_measurement: s
     heat_temp:
       name: Heating Temperature (Comfort)
       description: Target temperature when Comfort mode is active.
@@ -61,6 +84,7 @@ blueprint:
           min: 5
           max: 30
           step: 0.5
+          unit_of_measurement: °C
     eco_temp:
       name: Eco Temperature
       description: Target temperature when Eco mode is active.
@@ -69,6 +93,7 @@ blueprint:
           min: 5
           max: 30
           step: 0.5
+          unit_of_measurement: °C
     off_start:
       name: Heating-Free Period - Start Date
       description: >
@@ -137,12 +162,19 @@ blueprint:
       <<: *weekday_schedule
 
 mode: queued
+# Every setpoint report queues a run; above the default of 10 a burst of
+# reports would drop later triggers, possibly a timer.finished. Counts all
+# runs: the running one and up to 49 waiting.
+max: 50
 
 variables:
   thermostat: !input thermostat
   state_helper: !input state_helper
   plan_timer: !input plan_timer
   override_duration: !input override_duration
+  setpoint_grace_period: !input setpoint_grace_period
+  # Setpoint changes only select modes if the state helper offers Manual.
+  manual_enabled: "{{ 'Manual' in (state_attr(state_helper, 'options') or []) }}"
   heat_temp: !input heat_temp
   eco_temp: !input eco_temp
   off_start: !input off_start
@@ -173,7 +205,23 @@ triggers:
       - Comfort
       - Eco
       - "Off"
+      - Manual
     id: state_changed
+  # Any change of the setpoint, whatever its source (card, knob on the
+  # device, other automations). Only acted on with the Manual option.
+  - trigger: state
+    entity_id: !input thermostat
+    attribute: temperature
+    id: setpoint_changed
+  # The same setpoint, once it has stayed unchanged for the grace period:
+  # re-checks a setpoint change the grace period ignored (see the
+  # conditions).
+  - trigger: state
+    entity_id: !input thermostat
+    attribute: temperature
+    for:
+      seconds: !input setpoint_grace_period
+    id: setpoint_settled
   - trigger: homeassistant
     event: start
     id: ha_start
@@ -203,6 +251,74 @@ conditions:
           - condition: state
             entity_id: !input plan_timer
             state: active
+  # Setpoint changes are opt-in via the Manual option.
+  - condition: or
+    conditions:
+      - condition: not
+        conditions:
+          - condition: trigger
+            id:
+              - setpoint_changed
+              - setpoint_settled
+      - condition: and
+        conditions:
+          - "{{ manual_enabled }}"
+          # A missing attribute reads as None, so a thermostat that appears,
+          # goes away or reconnects (e.g. a TRV back from unavailable with
+          # its stored setpoint) changes the setpoint without anyone
+          # touching it. Likewise a thermostat reporting no setpoint while
+          # off that is switched on directly on the device: changing the
+          # HVAC mode directly isn't corrected, so neither is the setpoint
+          # it brings. Checked on the trigger, as it is about the
+          # transition, not the state at run time; a re-check carries the
+          # transition it re-checks, so it is filtered alike.
+          # Not caught: a device switched off directly that reports a
+          # numeric frost setpoint (21 -> off + 5) gets it mapped to Manual,
+          # which switches heating back on (no grace period applies).
+          - >
+            {{ trigger.from_state is not none and trigger.to_state is not none
+               and trigger.from_state.state not in ['unavailable', 'unknown']
+               and trigger.to_state.state not in ['unavailable', 'unknown']
+               and trigger.from_state.attributes.get('temperature') is not none }}
+          # Re-check of a setpoint change the grace period ignored. The
+          # state trigger's `for` fires once the setpoint has stayed
+          # unchanged for the grace period after a change, without any
+          # waiting run blocking the queue; a further change cancels it and
+          # starts a new one. As the change happened after the mode change,
+          # the grace period has ended by then, and the run evaluates the
+          # setpoint as if it had just changed.
+          # Fires only if the change may have been ignored: it happened
+          # within the grace period after the helper's last change, and that
+          # change wasn't the mapping's (the mark, see the grace period check
+          # in the actions). Not in Off: a device switched off may report a
+          # frost setpoint late, which the grace period is meant to swallow
+          # for good. Not if the setpoint already fits Comfort or Eco, e.g.
+          # the automation's own write after a mode change.
+          # Selecting Manual directly while the device reports its stored
+          # setpoint late (within the grace period) lets the re-check extend
+          # the override, so it may last up to twice the grace period longer.
+          # Edge cases: the helper changing again before the re-check
+          # supersedes the ignored change (the re-check falls into the new
+          # grace period, or fails here if the mapping made that change). A
+          # re-check is lost on a reload or restart, as pending `for`
+          # triggers are, and if something selects the active option again
+          # (setting the mark) before it fires.
+          - condition: or
+            conditions:
+              - condition: not
+                conditions:
+                  - condition: trigger
+                    id: setpoint_settled
+              - >
+                {%- set helper_state = states[state_helper] -%}
+                {%- set setpoint = state_attr(thermostat, 'temperature') -%}
+                {%- set mode_temp = {'Comfort': heat_temp, 'Eco': eco_temp}.get(helper_state.state) -%}
+                {{ setpoint_grace_period > 0
+                   and helper_state.last_reported <= helper_state.last_updated
+                   and (trigger.to_state.last_updated - helper_state.last_changed).total_seconds() < setpoint_grace_period
+                   and helper_state.state != 'Off'
+                   and is_number(setpoint)
+                   and (mode_temp is none or (setpoint | float - mode_temp) | abs > 0.01) }}
 
 actions:
   ######################################################################
@@ -244,6 +360,100 @@ actions:
 
   - variables:
       now_ts: "{{ now() | as_timestamp | int }}"
+      # Setpoint and mode as they are when this run executes, not when it
+      # was triggered: with mode: queued, an earlier run (e.g. switching to
+      # Off) may have changed both in the meantime.
+      setpoint: "{{ state_attr(thermostat, 'temperature') }}"
+      helper_mode: "{{ states(state_helper) }}"
+      matches_heat: "{{ is_number(setpoint) and (setpoint | float - heat_temp) | abs <= 0.01 }}"
+      matches_eco: "{{ is_number(setpoint) and (setpoint | float - eco_temp) | abs <= 0.01 }}"
+      # The helper's last change was made by the setpoint mapping (see the
+      # grace period check below).
+      helper_marked: >
+        {%- set helper_state = states[state_helper] -%}
+        {{ helper_state.last_reported > helper_state.last_updated }}
+
+  # With mode: queued, a mode change may be replaced before its run
+  # executes, e.g. a knob turned quickly from 18 past 21 to 22 selects
+  # Comfort, then Manual. Acting on the stale mode would write its
+  # temperature and timer, and the thermostat reporting that temperature
+  # would select it again. The run of the current mode does the work.
+  # Comparing last_updated also catches a change away and back to the same
+  # mode (e.g. Comfort, Manual, Comfort): the later Comfort has its own run,
+  # and this one could write its temperature over a setpoint reported in
+  # between. (An attribute-only write to the helper, e.g. edited options,
+  # also stops it; that is rare enough to accept.)
+  - if:
+      - >
+        {{ trigger.id == 'state_changed'
+           and (trigger.to_state.state != helper_mode
+                or states[state_helper].last_updated != trigger.to_state.last_updated) }}
+    then:
+      - stop: Mode changed again before this run, the run of the current mode applies it
+
+  ######################################################################
+  # Setpoint changed → ignore what isn't a manual change
+  ######################################################################
+  # Checked before the (expensive) schedule evaluation, as every write to
+  # the thermostat, including the automation's own, triggers a run.
+  - if:
+      - condition: trigger
+        id:
+          - setpoint_changed
+          - setpoint_settled
+    then:
+      # E.g. null while the thermostat is off.
+      - if:
+          - "{{ not is_number(setpoint) }}"
+        then:
+          - stop: Setpoint ignored, it is not a number
+      # The re-check's condition was met when it fired; Off may have been
+      # selected while it waited in the queue (see the conditions).
+      - if:
+          - "{{ trigger.id == 'setpoint_settled' and helper_mode == 'Off' }}"
+        then:
+          - stop: Setpoint not re-checked in Off
+      # The automation's own writes after a mode change, and devices that
+      # report them late or in steps, land here.
+      #
+      # Only mode changes after which the automation writes the thermostat
+      # need the guard. Those made by the mapping below don't (the setpoint
+      # already fits the mode), and guarding them would swallow the rest of
+      # a knob turned step by step (Eco 18 -> 18.5 selects Manual, 19 ... 21
+      # would be ignored instead of selecting Comfort). The state alone
+      # can't tell who changed it: the mapping's context only points to a
+      # thermostat state that has long been replaced, and runs of the
+      # schedule or other automations look the same. So the mapping marks
+      # its change by selecting the same option a second time: the state
+      # machine then only moves last_reported (no state_changed, no new
+      # context, so nothing triggers) and last_reported > last_updated
+      # holds until the helper changes again by any other means.
+      # Edge cases: the mark is only set if the thermostat already heats,
+      # otherwise the following state_changed run switches it on and the
+      # device may report a stored setpoint, which the guard should catch.
+      # Unmarked, that run also writes the mode's temperature, which may
+      # snap back a setpoint reported since (e.g. in Off, 18 -> 21 -> 21.5
+      # turned quickly may end at 21).
+      # Anything else that selects the already active option (a card
+      # button for the active mode, another automation, a helper reload or
+      # UI save without change, homeassistant.update_entity) also sets the
+      # mark and ends the guard early; the schedule branch avoids this.
+      # Ignored changes are re-checked later (setpoint_settled trigger).
+      - if:
+          - >
+            {{ setpoint_grace_period > 0 and not helper_marked
+               and (now() - states[state_helper].last_changed).total_seconds() < setpoint_grace_period }}
+        then:
+          - stop: Setpoint ignored, the mode changed within the grace period
+      # Also catches the automation's own writes with a grace period of 0.
+      - if:
+          - >
+            {{ (helper_mode == 'Comfort' and matches_heat)
+               or (helper_mode == 'Eco' and matches_eco) }}
+        then:
+          - stop: Setpoint matches the current mode
+
+  - variables:
       # Mode resolver. resolve(timestamp) returns "<mode> <next_change_ts>"
       # using only the given timestamp (never now()), so it can be evaluated
       # for both now and the moment the state helper last changed. A
@@ -334,47 +544,123 @@ actions:
         {{ {'mode': current[0], 'previous_mode': previous[0], 'next_change_ts': current[1] | int} }}
 
   ######################################################################
-  # State helper → control thermostat
+  # Setpoint changed → select the matching mode
   ######################################################################
+  # A setpoint equal to the Comfort or Eco temperature selects that mode,
+  # anything else Manual. Selecting a different mode ends this run; the
+  # resulting state_changed run controls the thermostat and the timer like
+  # any other mode change. A further manual setpoint while already in Manual
+  # changes no state, so it falls through to extend the override below.
+  - if:
+      - condition: trigger
+        id:
+          - setpoint_changed
+          - setpoint_settled
+    then:
+      - variables:
+          # With equal Comfort and Eco temperatures the setpoint matches both;
+          # prefer the scheduled mode so no override starts.
+          target_mode: >
+            {%- if matches_heat and matches_eco -%}
+              {{ schedule.mode if schedule.mode in ['Comfort', 'Eco'] else 'Comfort' }}
+            {%- elif matches_heat -%}
+              Comfort
+            {%- elif matches_eco -%}
+              Eco
+            {%- else -%}
+              Manual
+            {%- endif -%}
+      - if:
+          - "{{ target_mode != helper_mode }}"
+        then:
+          - action: input_select.select_option
+            target:
+              entity_id: "{{ state_helper }}"
+            data:
+              option: "{{ target_mode }}"
+          # Marks the change as made by the mapping, so it starts no grace
+          # period (see the grace period check above).
+          - if:
+              - "{{ is_state(thermostat, 'heat') }}"
+            then:
+              - action: input_select.select_option
+                target:
+                  entity_id: "{{ state_helper }}"
+                data:
+                  option: "{{ target_mode }}"
+          - stop: Mode selected from the setpoint
+
   - if:
       - condition: trigger
         id:
           - state_changed
+          - setpoint_changed
+          - setpoint_settled
     then:
       - variables:
-          mode: "{{ trigger.to_state.state }}"
-          current_mode: "{{ states(thermostat) }}"
-          current_temp: "{{ state_attr(thermostat, 'temperature') }}"
-          desired_temp: "{{ heat_temp if mode == 'Comfort' else eco_temp }}"
+          # A state_changed run only gets here if this is its triggering mode.
+          mode: "{{ helper_mode }}"
+
+      ######################################################################
+      # State helper → control thermostat
+      ######################################################################
       - if:
-          - "{{ mode == 'Off' }}"
+          - condition: trigger
+            id: state_changed
         then:
-          - action: climate.set_hvac_mode
-            target:
-              entity_id: "{{ thermostat }}"
-            data:
-              hvac_mode: "off"
-        else:
+          - variables:
+              current_mode: "{{ states(thermostat) }}"
+              current_temp: "{{ state_attr(thermostat, 'temperature') }}"
+              desired_temp: "{{ heat_temp if mode == 'Comfort' else eco_temp }}"
           - if:
-              - "{{ current_mode != 'heat' }}"
+              - "{{ mode == 'Off' }}"
             then:
               - action: climate.set_hvac_mode
                 target:
                   entity_id: "{{ thermostat }}"
                 data:
-                  hvac_mode: "heat"
-          - if:
-              - "{{ current_temp != desired_temp }}"
-            then:
-              - action: climate.set_temperature
-                target:
-                  entity_id: "{{ thermostat }}"
-                data:
-                  temperature: "{{ desired_temp }}"
+                  hvac_mode: "off"
+            else:
+              # Also for Manual, even from Off or in the heating-off period.
+              - if:
+                  - "{{ current_mode != 'heat' }}"
+                then:
+                  - action: climate.set_hvac_mode
+                    target:
+                      entity_id: "{{ thermostat }}"
+                    data:
+                      hvac_mode: "heat"
+              # Manual keeps whatever setpoint the thermostat has. A mode
+              # the mapping selected (marked) already fits the setpoint, and
+              # if the thermostat has reported a new setpoint since, writing
+              # would snap it back; that report's own run maps it.
+              # The mark only counts with the Manual option (without it
+              # there is no mapping). It is on the very state this run was
+              # triggered by, as runs whose state was replaced stopped above.
+              # Edge case: anything else selecting the same option again
+              # before this run executes (a second tap on the card, a helper
+              # reload, homeassistant.update_entity) marks this state too, so
+              # the setpoint isn't written and stays until the next mode
+              # change.
+              - if:
+                  - >
+                    {{ mode != 'Manual' and current_temp != desired_temp
+                       and not (manual_enabled and helper_marked) }}
+                then:
+                  - action: climate.set_temperature
+                    target:
+                      entity_id: "{{ thermostat }}"
+                    data:
+                      temperature: "{{ desired_temp }}"
+
+      ######################################################################
+      # Override → move the timer
+      ######################################################################
       # Timed override: move the running timer to the override's end with
-      # timer.change, which keeps the timer's running duration, so the end can
-      # be postponed later (timer.change can't go beyond the running duration).
-      # The automation's own writes always hit the second case and are no-ops.
+      # timer.change, which keeps the timer's running duration, so the end
+      # can be postponed later (timer.change can't go beyond the running
+      # duration). The schedule's own writes always hit the schedule's end
+      # and are no-ops. A paused timer is left alone: no time limit.
       - if:
           - "{{ override_duration > 0 and is_state(plan_timer, 'active') }}"
         then:
@@ -383,17 +669,25 @@ actions:
               # schedule change, 0 if there is none.
               schedule_end_ts: >
                 {{ schedule.next_change_ts + 1 if schedule.next_change_ts > 0 else 0 }}
-              # Comfort or Eco against the schedule ends after
-              # override_duration, at the latest at the next schedule change.
-              # Off and the scheduled mode get the schedule's timer.
+              # An override started now ends after override_duration, at the
+              # latest at the next schedule change.
+              override_end_ts: >
+                {{ ([now_ts + override_duration * 60, schedule_end_ts] | reject('==', 0) | min) | int }}
+              finishes_ts: "{{ as_timestamp(state_attr(plan_timer, 'finishes_at')) | round | int }}"
+              running_duration: "{{ (state_attr(plan_timer, 'duration') | as_timedelta).total_seconds() | int }}"
+              # Manual (the schedule never resolves to it) and Comfort or Eco
+              # against the schedule are overrides. Off and the scheduled mode
+              # get the schedule's timer. A further setpoint change in Manual
+              # only extends the override, so an earlier end (e.g. postponed)
+              # is kept.
               target_ts: >
-                {%- if mode in ['Comfort', 'Eco'] and mode != schedule.mode -%}
-                  {{ ([now_ts + override_duration * 60, schedule_end_ts] | reject('==', 0) | min) | int }}
+                {%- if trigger.id in ['setpoint_changed', 'setpoint_settled'] -%}
+                  {{ [override_end_ts, finishes_ts] | max }}
+                {%- elif mode == 'Manual' or (mode in ['Comfort', 'Eco'] and mode != schedule.mode) -%}
+                  {{ override_end_ts }}
                 {%- else -%}
                   {{ schedule_end_ts }}
                 {%- endif -%}
-              finishes_ts: "{{ as_timestamp(state_attr(plan_timer, 'finishes_at')) | round | int }}"
-              running_duration: "{{ (state_attr(plan_timer, 'duration') | as_timedelta).total_seconds() | int }}"
           - choose:
               - conditions:
                   - "{{ target_ts == 0 }}"
@@ -460,9 +754,11 @@ actions:
               duration: "{{ schedule.next_change_ts - now_ts + 1 }}"
       # Otherwise (reload with a running timer) only write when the schedule's
       # mode changed since the state helper last changed, so a manual override
-      # survives a reload.
+      # survives a reload. Selecting the already active option would change
+      # nothing but mark the helper as set by the setpoint mapping, which
+      # would end a running grace period early.
       - if:
-          - "{{ force_write or schedule.mode != schedule.previous_mode }}"
+          - "{{ (force_write or schedule.mode != schedule.previous_mode) and states(state_helper) != schedule.mode }}"
         then:
           - action: input_select.select_option
             target:
